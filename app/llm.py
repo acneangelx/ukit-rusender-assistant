@@ -15,6 +15,7 @@ from app.search import SearchHit, tokenize
 logger = logging.getLogger(__name__)
 
 _CACHED_GEMINI_MODEL: str | None = None
+_CACHED_GROQ_MODEL: str | None = None
 
 DEFAULT_MODELS: dict[str, str] = {
     "openrouter": "openrouter/free",
@@ -51,12 +52,55 @@ GEMINI_EXCLUDED_SUBSTRINGS = (
     "exp-image",
 )
 
+GROQ_PREFERRED_CANDIDATES: list[str] = [
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3-32b",
+    "openai/gpt-oss-20b",
+    "llama-3.1-8b-instant",
+]
+
+GROQ_EXCLUDED_SUBSTRINGS = (
+    "whisper",
+    "guard",
+    "tts",
+    "playai",
+    "orpheus",
+    "safeguard",
+    "compound",
+)
+
 
 def resolve_llm_config() -> dict[str, str]:
-    provider = os.getenv("LLM_PROVIDER", "openrouter").strip().lower()
+    provider = os.getenv("LLM_PROVIDER", "").strip().lower()
     api_key = os.getenv("LLM_API_KEY", "").strip()
     model = os.getenv("LLM_MODEL", "").strip()
     base_url = os.getenv("LLM_BASE_URL", "").strip()
+
+    if not api_key:
+        for env_name, inferred_prov in (
+            ("GROQ_API_KEY", "groq"),
+            ("OPENROUTER_API_KEY", "openrouter"),
+            ("GEMINI_API_KEY", "gemini"),
+            ("GOOGLE_API_KEY", "gemini"),
+        ):
+            val = os.getenv(env_name, "").strip()
+            if val:
+                api_key = val
+                if not provider:
+                    provider = inferred_prov
+                break
+
+    if not provider and api_key:
+        if api_key.startswith("gsk_"):
+            provider = "groq"
+        elif api_key.startswith("sk-or-"):
+            provider = "openrouter"
+        elif api_key.startswith("AIza"):
+            provider = "gemini"
+
+    if not provider:
+        provider = "openrouter"
 
     if not model and provider in DEFAULT_MODELS:
         model = DEFAULT_MODELS[provider]
@@ -196,6 +240,43 @@ async def _discover_gemini_models(api_key: str) -> list[str]:
     return candidates[:5]
 
 
+def _groq_model_sort_key(model_id: str) -> tuple[int, int, str]:
+    low = model_id.lower()
+    if model_id in GROQ_PREFERRED_CANDIDATES:
+        return (0, GROQ_PREFERRED_CANDIDATES.index(model_id), low)
+    is_family = 0 if any(fam in low for fam in ("llama", "qwen", "gpt-oss")) else 1
+    size_match = re.search(r"(\d+)b", low)
+    size_b = int(size_match.group(1)) if size_match else 0
+    return (1 + is_family, -size_b, low)
+
+
+async def _discover_groq_models(api_key: str) -> list[str]:
+    endpoint = "https://api.groq.com/openai/v1/models"
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(endpoint, headers={"Authorization": f"Bearer {api_key}"})
+            if resp.status_code >= 400:
+                return []
+            models = resp.json().get("data") or []
+    except Exception:
+        return []
+
+    candidates: list[str] = []
+    for item in models:
+        if item.get("active") is False:
+            continue
+        mid = (item.get("id") or "").strip()
+        if not mid:
+            continue
+        low = mid.lower()
+        if any(bad in low for bad in GROQ_EXCLUDED_SUBSTRINGS):
+            continue
+        candidates.append(mid)
+
+    candidates.sort(key=_groq_model_sort_key)
+    return candidates[:5]
+
+
 async def _call_openai_chat(
     endpoint: str,
     api_key: str,
@@ -263,6 +344,52 @@ async def _call_gemini_chat(
         return "".join(p.get("text", "") for p in parts).strip()
 
 
+async def _invoke_with_discovery(
+    provider_label: str,
+    initial_queue: list[str],
+    discovered_already: bool,
+    fallback_candidates: list[str],
+    discover_fn: Any,
+    call_fn: Any,
+    on_success: Any,
+    on_reset_cache: Any,
+) -> tuple[str, str]:
+    queue = list(initial_queue)
+    tried: set[str] = set()
+    attempts = 0
+    last_exc: Exception | None = None
+
+    while queue and attempts < 3:
+        candidate = queue.pop(0)
+        if candidate in tried:
+            continue
+        tried.add(candidate)
+        attempts += 1
+
+        try:
+            text = await call_fn(candidate)
+            on_success(candidate)
+            return text, candidate
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            code = exc.response.status_code
+            if code in (401, 403):
+                raise
+            if code in (400, 404, 429) and not discovered_already and attempts < 3:
+                discovered_already = True
+                on_reset_cache()
+                discovered = await discover_fn()
+                for m in discovered or fallback_candidates:
+                    if m not in tried and m not in queue:
+                        queue.append(m)
+        except Exception as exc:
+            last_exc = exc
+
+    if last_exc:
+        raise last_exc
+    raise RuntimeError(f"No active {provider_label} models available")
+
+
 async def _invoke_gemini(
     api_key: str,
     env_model: str,
@@ -285,39 +412,60 @@ async def _invoke_gemini(
         discovered = await _discover_gemini_models(api_key)
         queue.extend(discovered or GEMINI_PREFERRED_CANDIDATES)
 
-    tried: set[str] = set()
-    attempts = 0
-    last_exc: Exception | None = None
+    def set_cache(m: str) -> None:
+        global _CACHED_GEMINI_MODEL
+        _CACHED_GEMINI_MODEL = m
 
-    while queue and attempts < 3:
-        candidate = queue.pop(0)
-        if candidate in tried:
-            continue
-        tried.add(candidate)
-        attempts += 1
+    def reset_cache() -> None:
+        global _CACHED_GEMINI_MODEL
+        _CACHED_GEMINI_MODEL = None
 
-        try:
-            text = await _call_gemini_chat(api_key, candidate, system_prompt, history, user_message)
-            _CACHED_GEMINI_MODEL = candidate
-            return text, candidate
-        except httpx.HTTPStatusError as exc:
-            last_exc = exc
-            code = exc.response.status_code
-            if code in (401, 403):
-                raise
-            if code in (400, 404, 429) and not discovered_already and attempts < 3:
-                discovered_already = True
-                _CACHED_GEMINI_MODEL = None
-                discovered = await _discover_gemini_models(api_key)
-                for m in discovered or GEMINI_PREFERRED_CANDIDATES:
-                    if m not in tried and m not in queue:
-                        queue.append(m)
-        except Exception as exc:
-            last_exc = exc
+    return await _invoke_with_discovery(
+        provider_label="Gemini",
+        initial_queue=queue,
+        discovered_already=discovered_already,
+        fallback_candidates=GEMINI_PREFERRED_CANDIDATES,
+        discover_fn=lambda: _discover_gemini_models(api_key),
+        call_fn=lambda m: _call_gemini_chat(api_key, m, system_prompt, history, user_message),
+        on_success=set_cache,
+        on_reset_cache=reset_cache,
+    )
 
-    if last_exc:
-        raise last_exc
-    raise RuntimeError("No active Gemini models available")
+
+async def _invoke_groq(
+    api_key: str,
+    env_model: str,
+    messages: list[dict[str, str]],
+) -> tuple[str, str]:
+    global _CACHED_GROQ_MODEL
+
+    queue: list[str] = []
+    pinned_env = env_model.strip()
+    if pinned_env:
+        queue.append(pinned_env)
+    elif _CACHED_GROQ_MODEL:
+        queue.append(_CACHED_GROQ_MODEL)
+    else:
+        queue.extend(GROQ_PREFERRED_CANDIDATES[:2])
+
+    def set_cache(m: str) -> None:
+        global _CACHED_GROQ_MODEL
+        _CACHED_GROQ_MODEL = m
+
+    def reset_cache() -> None:
+        global _CACHED_GROQ_MODEL
+        _CACHED_GROQ_MODEL = None
+
+    return await _invoke_with_discovery(
+        provider_label="Groq",
+        initial_queue=queue,
+        discovered_already=False,
+        fallback_candidates=GROQ_PREFERRED_CANDIDATES,
+        discover_fn=lambda: _discover_groq_models(api_key),
+        call_fn=lambda m: _call_openai_chat("https://api.groq.com/openai/v1/chat/completions", api_key, m, messages),
+        on_success=set_cache,
+        on_reset_cache=reset_cache,
+    )
 
 
 async def _invoke_provider(
@@ -373,14 +521,8 @@ async def _invoke_provider(
             raise last_exc
 
     if provider == "groq":
-        m = model or DEFAULT_MODELS["groq"]
-        text = await _call_openai_chat(
-            "https://api.groq.com/openai/v1/chat/completions",
-            api_key,
-            m,
-            messages,
-        )
-        return text, m
+        raw_env_model = os.getenv("LLM_MODEL", "").strip()
+        return await _invoke_groq(api_key, raw_env_model, messages)
 
     if provider == "openai_compatible":
         if not base_url:

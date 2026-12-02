@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -12,6 +13,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.llm import resolve_llm_config  # noqa: E402
 from app.main import app  # noqa: E402
 from app.search import KnowledgeBaseIndex  # noqa: E402
 
@@ -142,6 +144,31 @@ def test_api_endpoints() -> None:
         assert_clean_typography(oos_data["answer"], "oos answer")
 
 
+def test_env_resolution() -> None:
+    keys = ("LLM_PROVIDER", "LLM_API_KEY", "LLM_MODEL", "GROQ_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        for k in keys:
+            os.environ.pop(k, None)
+
+        os.environ["LLM_API_KEY"] = "gsk_test123"
+        cfg1 = resolve_llm_config()
+        assert cfg1["provider"] == "groq", cfg1
+        assert cfg1["api_key"] == "gsk_test123", cfg1
+
+        os.environ.pop("LLM_API_KEY", None)
+        os.environ["GROQ_API_KEY"] = "gsk_from_groq_env"
+        cfg2 = resolve_llm_config()
+        assert cfg2["provider"] == "groq", cfg2
+        assert cfg2["api_key"] == "gsk_from_groq_env", cfg2
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def test_project_typography() -> None:
     files = [
         ROOT_DIR / "app" / "prompts.py",
@@ -161,6 +188,8 @@ if __name__ == "__main__":
     print("[PASS] test_retrieval_cases")
     test_api_endpoints()
     print("[PASS] test_api_endpoints")
+    test_env_resolution()
+    print("[PASS] test_env_resolution")
     test_project_typography()
     print("[PASS] test_project_typography")
     print("ALL TESTS PASSED!")
