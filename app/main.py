@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app.llm import generate_support_answer, resolve_llm_config, test_llm_connection
+from app.llm import generate_support_answer, resolve_llm_config
 from app.prompts import normalize_typography
 from app.search import KnowledgeBaseIndex
 
@@ -90,28 +90,16 @@ class HistoryMessage(BaseModel):
     content: str
 
 
-class LLMOverride(BaseModel):
-    provider: str | None = None
-    api_key: str | None = None
-    model: str | None = None
-    base_url: str | None = None
-
-
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     project: Literal["all", "ukit", "rusender"] = "all"
     history: list[HistoryMessage] = Field(default_factory=list)
-    llm_override: LLMOverride | None = None
 
 
 class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=500)
     project: Literal["all", "ukit", "rusender"] = "all"
     top_k: int = Field(default=5, ge=1, le=10)
-
-
-class TestLLMRequest(BaseModel):
-    llm_override: LLMOverride | None = None
 
 
 def to_plain_support_text(text: str) -> str:
@@ -134,7 +122,7 @@ async def api_status() -> dict[str, Any]:
     kb = get_kb()
     cfg = resolve_llm_config()
     provider = cfg["provider"]
-    server_llm_configured = provider != "none" and (
+    ai_configured = provider != "none" and (
         bool(cfg["api_key"]) or provider == "openai_compatible"
     )
     return {
@@ -143,9 +131,7 @@ async def api_status() -> dict[str, Any]:
         "total_articles": kb.stats.get("total", len(kb.articles)),
         "total_chunks": len(kb.chunks),
         "updated_at": kb.generated_at,
-        "server_llm_configured": server_llm_configured,
-        "provider": provider,
-        "model": cfg["model"] if server_llm_configured else "",
+        "ai_configured": ai_configured,
     }
 
 
@@ -184,15 +170,12 @@ async def api_chat(req: ChatRequest) -> dict[str, Any]:
     retrieval = kb.search(query, project_filter=req.project, top_k=5)
     hits = retrieval["hits"] if retrieval["is_relevant"] else []
 
-    override_dict = req.llm_override.model_dump() if req.llm_override else None
     history_list = [h.model_dump() for h in req.history]
-
     gen = await generate_support_answer(
         query=query,
         hits=hits,
         is_relevant=retrieval["is_relevant"],
         history=history_list,
-        llm_override=override_dict,
     )
 
     sources = [
@@ -214,15 +197,7 @@ async def api_chat(req: ChatRequest) -> dict[str, Any]:
         "sources": sources,
         "detected_project": retrieval["detected_project"],
         "mode": gen["mode"],
-        "model_used": gen["model_used"],
-        "notice": gen["notice"],
     }
-
-
-@app.post("/api/test-llm")
-async def api_test_llm(req: TestLLMRequest) -> dict[str, Any]:
-    override_dict = req.llm_override.model_dump() if req.llm_override else None
-    return await test_llm_connection(override_dict)
 
 
 if __name__ == "__main__":

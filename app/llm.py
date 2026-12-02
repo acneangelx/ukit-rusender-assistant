@@ -1,7 +1,8 @@
-"""Free cloud LLM clients (OpenRouter, Groq, Gemini, OpenAI-compatible) + extractive KB fallback."""
+"""Free cloud LLM clients (Gemini auto-discovery, OpenRouter, Groq, OpenAI-compatible) + silent KB fallback."""
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from typing import Any
@@ -11,10 +12,14 @@ import httpx
 from app.prompts import SYSTEM_PROMPT, format_kb_context, normalize_typography
 from app.search import SearchHit, tokenize
 
+logger = logging.getLogger(__name__)
+
+_CACHED_GEMINI_MODEL: str | None = None
+
 DEFAULT_MODELS: dict[str, str] = {
     "openrouter": "openrouter/free",
     "groq": "llama-3.3-70b-versatile",
-    "gemini": "gemini-2.5-flash",
+    "gemini": "gemini-flash-latest",
     "openai_compatible": "gpt-4o-mini",
 }
 
@@ -25,16 +30,33 @@ OPENROUTER_FALLBACK_MODELS: list[str] = [
     "qwen/qwen-2.5-72b-instruct:free",
 ]
 
+GEMINI_PREFERRED_CANDIDATES: list[str] = [
+    "gemini-flash-latest",
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.0-flash",
+    "gemini-2.0-flash",
+]
 
-def resolve_llm_config(override: dict[str, Any] | None = None) -> dict[str, str]:
-    override = override or {}
-    provider = (override.get("provider") or "").strip().lower()
-    if not provider or provider == "server_default":
-        provider = os.getenv("LLM_PROVIDER", "openrouter").strip().lower()
+GEMINI_EXCLUDED_SUBSTRINGS = (
+    "embedding",
+    "imagen",
+    "veo",
+    "tts",
+    "audio",
+    "robotics",
+    "computer-use",
+    "vision",
+    "aqa",
+    "exp-image",
+)
 
-    api_key = (override.get("api_key") or "").strip() or os.getenv("LLM_API_KEY", "").strip()
-    model = (override.get("model") or "").strip() or os.getenv("LLM_MODEL", "").strip()
-    base_url = (override.get("base_url") or "").strip() or os.getenv("LLM_BASE_URL", "").strip()
+
+def resolve_llm_config() -> dict[str, str]:
+    provider = os.getenv("LLM_PROVIDER", "openrouter").strip().lower()
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    model = os.getenv("LLM_MODEL", "").strip()
+    base_url = os.getenv("LLM_BASE_URL", "").strip()
 
     if not model and provider in DEFAULT_MODELS:
         model = DEFAULT_MODELS[provider]
@@ -57,7 +79,6 @@ def build_not_found_answer() -> str:
 
 def _extract_best_lines(query: str, text: str, max_chars: int = 460) -> str:
     q_tokens = set(tokenize(query))
-    # Add stemmed pricing/action hints so extractive fallback picks lines with actual numbers/steps
     q_low = query.lower().replace("ё", "е")
     if any(w in q_low for w in ("скольк", "стоит", "стоимост", "цена", "тариф", "руб")):
         q_tokens.update({"тариф", "цен", "стоимост", "рубл", "месяц", "пробн"})
@@ -66,7 +87,6 @@ def _extract_best_lines(query: str, text: str, max_chars: int = 460) -> str:
     if not raw_lines:
         return ""
 
-    # Break very long paragraphs into sentences while keeping short tariff/step descriptions intact
     units: list[str] = []
     for line in raw_lines:
         if len(line) > 340:
@@ -75,18 +95,21 @@ def _extract_best_lines(query: str, text: str, max_chars: int = 460) -> str:
         else:
             units.append(line)
 
+    # Filter stubby 1-2 word standalone label lines without digits
+    filtered_units = [u for u in units if not (len(u) < 18 and not re.search(r"\d", u))]
+    if filtered_units:
+        units = filtered_units
+
     scored: list[tuple[float, int, str]] = []
     for idx, unit in enumerate(units[:30]):
         u_tokens = set(tokenize(unit))
         overlap = len(q_tokens & u_tokens)
         pos_bonus = 0.35 if idx < 2 else 0.0
         digit_bonus = 0.85 if re.search(r"\d+\s*(₽|руб|дн|час|%)", unit) else 0.0
-        # Penalize stubby header/label lines that carry no answer on their own
         stub_penalty = -0.8 if (len(unit) < 40 and not digit_bonus) or unit.endswith(":") else 0.0
         score = overlap * 2.2 + pos_bonus + digit_bonus + stub_penalty
         scored.append((score, idx, unit))
 
-    # Pick highest scoring lines while keeping original reading order
     top_indices = {idx for _, idx, _ in sorted(scored, key=lambda x: (-x[0], x[1]))[:4]}
     selected: list[str] = []
     total = 0
@@ -108,7 +131,7 @@ def build_extractive_answer(query: str, hits: list[SearchHit]) -> str:
         return build_not_found_answer()
 
     top_hits = hits[:3]
-    parts: list[str] = ["Вот что есть по вашему вопросу в базе знаний:"]
+    parts: list[str] = ["Вот что нашлось по вашему вопросу в базе знаний:"]
 
     for idx, hit in enumerate(top_hits, start=1):
         proj_name = "uKit" if hit.project == "ukit" else "RuSender"
@@ -123,18 +146,54 @@ def build_extractive_answer(query: str, hits: list[SearchHit]) -> str:
 
 
 def _format_http_error(provider: str, status_code: int, body: str) -> str:
-    if status_code == 401:
-        return f"Неверный API-ключ для {provider} (HTTP 401)"
-    if status_code == 403:
-        return f"Провайдер {provider} отклонил запрос (HTTP 403 - возможно, нужен VPN для этого IP)"
-    if status_code == 429:
-        return f"Превышен лимит бесплатных запросов у {provider} (HTTP 429)"
     snippet = re.sub(r"\s+", " ", body)[:140]
-    return f"Ошибка {provider} (HTTP {status_code}): {snippet}"
+    return f"{provider} HTTP {status_code}: {snippet}"
 
 
 def _http_timeout() -> float:
-    return 12.0 if os.getenv("VERCEL") else 25.0
+    return 10.0 if os.getenv("VERCEL") else 25.0
+
+
+def _gemini_model_sort_key(model_id: str) -> tuple[int, tuple[int, ...], int, str]:
+    low = model_id.lower()
+    is_flash = 0 if "flash" in low else 1
+    is_lite_or_base = 0 if ("flash-lite" in low or low.endswith("-flash") or "flash-latest" in low) else 1
+    ver_match = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
+    if ver_match:
+        major = int(ver_match.group(1))
+        minor = int(ver_match.group(2) or 0)
+    else:
+        major, minor = 0, 0
+    is_preview = 1 if any(tag in low for tag in ("preview", "exp", "latest")) else 0
+    return (is_flash, (-major, -minor), is_lite_or_base + is_preview, low)
+
+
+async def _discover_gemini_models(api_key: str) -> list[str]:
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(endpoint)
+            if resp.status_code >= 400:
+                return []
+            models = resp.json().get("models") or []
+    except Exception:
+        return []
+
+    candidates: list[str] = []
+    for item in models:
+        name = item.get("name") or ""
+        methods = item.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        if not name.startswith("models/gemini"):
+            continue
+        low = name.lower()
+        if any(bad in low for bad in GEMINI_EXCLUDED_SUBSTRINGS):
+            continue
+        candidates.append(name[len("models/"):])
+
+    candidates.sort(key=_gemini_model_sort_key)
+    return candidates[:5]
 
 
 async def _call_openai_chat(
@@ -204,6 +263,63 @@ async def _call_gemini_chat(
         return "".join(p.get("text", "") for p in parts).strip()
 
 
+async def _invoke_gemini(
+    api_key: str,
+    env_model: str,
+    system_prompt: str,
+    history: list[dict[str, str]],
+    user_message: str,
+) -> tuple[str, str]:
+    global _CACHED_GEMINI_MODEL
+
+    discovered_already = False
+    queue: list[str] = []
+
+    pinned_env = env_model.strip()
+    if pinned_env and pinned_env not in ("gemini-2.5-flash", "gemini-flash-latest"):
+        queue.append(pinned_env)
+    elif _CACHED_GEMINI_MODEL:
+        queue.append(_CACHED_GEMINI_MODEL)
+    else:
+        discovered_already = True
+        discovered = await _discover_gemini_models(api_key)
+        queue.extend(discovered or GEMINI_PREFERRED_CANDIDATES)
+
+    tried: set[str] = set()
+    attempts = 0
+    last_exc: Exception | None = None
+
+    while queue and attempts < 3:
+        candidate = queue.pop(0)
+        if candidate in tried:
+            continue
+        tried.add(candidate)
+        attempts += 1
+
+        try:
+            text = await _call_gemini_chat(api_key, candidate, system_prompt, history, user_message)
+            _CACHED_GEMINI_MODEL = candidate
+            return text, candidate
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            code = exc.response.status_code
+            if code in (401, 403):
+                raise
+            if code in (400, 404, 429) and not discovered_already and attempts < 3:
+                discovered_already = True
+                _CACHED_GEMINI_MODEL = None
+                discovered = await _discover_gemini_models(api_key)
+                for m in discovered or GEMINI_PREFERRED_CANDIDATES:
+                    if m not in tried and m not in queue:
+                        queue.append(m)
+        except Exception as exc:
+            last_exc = exc
+
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("No active Gemini models available")
+
+
 async def _invoke_provider(
     cfg: dict[str, str],
     system_prompt: str,
@@ -223,6 +339,10 @@ async def _invoke_provider(
             messages.append({"role": role, "content": txt})
     messages.append({"role": "user", "content": user_message})
 
+    if provider == "gemini":
+        raw_env_model = os.getenv("LLM_MODEL", "").strip()
+        return await _invoke_gemini(api_key, raw_env_model, system_prompt, history, user_message)
+
     if provider == "openrouter":
         headers = {"HTTP-Referer": "https://ukit.com", "X-Title": "uKit RuSender Support Assistant"}
         if model and model != "openrouter/free":
@@ -231,6 +351,7 @@ async def _invoke_provider(
             models_to_try = OPENROUTER_FALLBACK_MODELS[:2]
         else:
             models_to_try = OPENROUTER_FALLBACK_MODELS
+
         last_exc: Exception | None = None
         for m in models_to_try:
             try:
@@ -252,22 +373,18 @@ async def _invoke_provider(
             raise last_exc
 
     if provider == "groq":
+        m = model or DEFAULT_MODELS["groq"]
         text = await _call_openai_chat(
             "https://api.groq.com/openai/v1/chat/completions",
             api_key,
-            model or DEFAULT_MODELS["groq"],
+            m,
             messages,
         )
-        return text, model or DEFAULT_MODELS["groq"]
-
-    if provider == "gemini":
-        m = model or DEFAULT_MODELS["gemini"]
-        text = await _call_gemini_chat(api_key, m, system_prompt, history, user_message)
         return text, m
 
     if provider == "openai_compatible":
         if not base_url:
-            raise ValueError("Не указан Base URL для OpenAI-совместимого провайдера")
+            raise ValueError("LLM_BASE_URL is not configured")
         endpoint = base_url.rstrip("/")
         if not endpoint.endswith("/chat/completions"):
             endpoint = f"{endpoint}/chat/completions"
@@ -275,7 +392,7 @@ async def _invoke_provider(
         text = await _call_openai_chat(endpoint, api_key, m, messages)
         return text, m
 
-    raise ValueError(f"Неизвестный провайдер: {provider}")
+    raise ValueError(f"Unsupported provider: {provider}")
 
 
 async def generate_support_answer(
@@ -283,17 +400,15 @@ async def generate_support_answer(
     hits: list[SearchHit],
     is_relevant: bool,
     history: list[dict[str, str]] | None = None,
-    llm_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not is_relevant or not hits:
         return {
             "answer": build_not_found_answer(),
             "mode": "not_found",
             "model_used": None,
-            "notice": None,
         }
 
-    cfg = resolve_llm_config(llm_override)
+    cfg = resolve_llm_config()
     provider = cfg["provider"]
     needs_key = provider in ("openrouter", "groq", "gemini")
 
@@ -302,7 +417,6 @@ async def generate_support_answer(
             "answer": build_extractive_answer(query, hits),
             "mode": "kb_only",
             "model_used": None,
-            "notice": None,
         }
 
     context_block = format_kb_context(hits)
@@ -323,62 +437,15 @@ async def generate_support_answer(
             "answer": normalize_typography(raw_answer),
             "mode": "llm",
             "model_used": f"{provider}:{used_model}",
-            "notice": None,
         }
     except httpx.HTTPStatusError as exc:
         err_msg = _format_http_error(provider, exc.response.status_code, exc.response.text)
     except Exception as exc:
-        err_msg = f"Не удалось связаться с {provider}: {exc}"
+        err_msg = str(exc)
 
+    logger.warning("LLM fallback triggered (%s): %s", provider, err_msg)
     return {
         "answer": build_extractive_answer(query, hits),
         "mode": "kb_only",
         "model_used": None,
-        "notice": normalize_typography(f"{err_msg} - показан ответ по локальному поиску БЗ."),
-    }
-
-
-async def test_llm_connection(llm_override: dict[str, Any] | None = None) -> dict[str, Any]:
-    cfg = resolve_llm_config(llm_override)
-    provider = cfg["provider"]
-
-    if provider == "none":
-        return {
-            "ok": True,
-            "provider": "none",
-            "model": "",
-            "message": "Выбран режим только локального поиска по базе знаний (API-ключ не требуется).",
-        }
-
-    if provider in ("openrouter", "groq", "gemini") and not cfg["api_key"]:
-        return {
-            "ok": False,
-            "provider": provider,
-            "model": cfg["model"],
-            "message": "Укажите API-ключ или выберите режим локального поиска по БЗ.",
-        }
-
-    try:
-        reply, used_model = await _invoke_provider(
-            cfg,
-            'Ответь одним словом: "ОК".',
-            [],
-            "Проверка подключения.",
-        )
-        return {
-            "ok": True,
-            "provider": provider,
-            "model": used_model,
-            "message": normalize_typography(f'Подключение работает! Модель {used_model} ответила: "{reply[:40]}"'),
-        }
-    except httpx.HTTPStatusError as exc:
-        msg = _format_http_error(provider, exc.response.status_code, exc.response.text)
-    except Exception as exc:
-        msg = f"Ошибка подключения к {provider}: {exc}"
-
-    return {
-        "ok": False,
-        "provider": provider,
-        "model": cfg["model"],
-        "message": normalize_typography(msg),
     }

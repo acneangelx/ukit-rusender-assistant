@@ -3,28 +3,30 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Ассистент поддержки uKit / RuSender</title>
+  <title>Помощник uKit и RuSender</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">?</div>
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+            <path d="M12 7v2"></path>
+            <path d="M12 13h.01"></path>
+          </svg>
+        </div>
         <div class="brand-text">
-          <h1>Ассистент поддержки uKit / RuSender</h1>
-          <p class="subtitle">Поиск по официальным базам знаний и быстрые ответы для клиентов</p>
+          <h1>Помощник uKit и RuSender</h1>
+          <p class="subtitle">Быстрые ответы по официальным базам знаний</p>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <div class="pill pill-muted" id="kb-stats" title="Загруженные статьи из баз знаний">
+        <div class="pill pill-muted" id="kb-stats" title="Актуальная база знаний">
           Загрузка БЗ...
         </div>
-        <div class="pill pill-mode" id="mode-indicator" title="Текущий режим генерации">
-          Поиск по БЗ
-        </div>
-        <button type="button" class="btn btn-ghost" id="btn-settings">Настройки API</button>
         <button type="button" class="btn btn-secondary" id="btn-new-chat">Новый диалог</button>
       </div>
     </header>
@@ -32,7 +34,7 @@
     <section class="toolbar" aria-label="Выбор проекта">
       <div class="segmented" role="tablist" aria-label="Фильтр проекта">
         <button type="button" class="seg-btn active" data-project="all" role="tab" aria-selected="true">
-          Все проекты (авто)
+          Все проекты
         </button>
         <button type="button" class="seg-btn" data-project="ukit" role="tab" aria-selected="false">
           uKit
@@ -42,17 +44,17 @@
         </button>
       </div>
       <div class="toolbar-hint" id="project-hint">
-        Проект определяется автоматически по смыслу вопроса
+        Проект определяется автоматически по вопросу
       </div>
     </section>
 
     <main class="chat-area" id="chat-area">
       <div class="welcome" id="welcome-screen">
         <div class="welcome-card">
-          <h2>Задайте вопрос клиента по uKit или RuSender</h2>
+          <h2>Чем помочь по uKit или RuSender?</h2>
           <p>
-            Ассистент найдёт подходящие статьи в локальной базе знаний и соберёт краткий ответ
-            без канцелярии со ссылками на инструкции. Нажмите на любой пример ниже или введите свой вопрос.
+            Задайте вопрос своими словами - помощник найдёт ответ в официальных базах знаний
+            и приложит ссылки на нужные инструкции.
           </p>
           <div class="examples-grid" id="examples-grid"></div>
         </div>
@@ -74,70 +76,9 @@
       </form>
       <div class="composer-foot">
         <span>Enter - отправить, Shift+Enter - новая строка</span>
-        <span>Источники: ukit.com/ru/help и rusender.ru/knowledge-base</span>
+        <span>Базы знаний: ukit.com/ru/help и rusender.ru/knowledge-base</span>
       </div>
     </footer>
-  </div>
-
-  <div class="modal-backdrop" id="settings-modal" hidden>
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-      <div class="modal-head">
-        <h2 id="modal-title">Настройки API нейросети</h2>
-        <button type="button" class="btn-icon" id="btn-close-modal" aria-label="Закрыть">x</button>
-      </div>
-
-      <form id="settings-form" class="modal-body">
-        <p class="modal-desc">
-          Ключ хранится только в текущей сессии браузера (sessionStorage) и не сохраняется на сервере.
-          Без ключа ассистент работает в режиме локального поиска по базе знаний.
-        </p>
-
-        <label class="field">
-          <span>Провайдер</span>
-          <select id="cfg-provider">
-            <option value="server_default">По умолчанию с сервера</option>
-            <option value="openrouter">OpenRouter (бесплатно)</option>
-            <option value="groq">Groq (бесплатно)</option>
-            <option value="gemini">Google Gemini (бесплатно)</option>
-            <option value="openai_compatible">OpenAI-совместимый API</option>
-            <option value="none">Только локальный поиск по БЗ</option>
-          </select>
-        </label>
-
-        <label class="field" id="field-api-key">
-          <span>API-ключ</span>
-          <input type="password" id="cfg-api-key" placeholder="Вставьте бесплатный ключ (sk-or-... / gsk_... / AIza...)">
-        </label>
-
-        <label class="field" id="field-model">
-          <span>Модель (необязательно)</span>
-          <input type="text" id="cfg-model" placeholder="Оставьте пустым для бесплатной модели по умолчанию">
-        </label>
-
-        <label class="field" id="field-base-url" hidden>
-          <span>Base URL (для OpenAI-совместимого API)</span>
-          <input type="url" id="cfg-base-url" placeholder="https://example.com/v1">
-        </label>
-
-        <div class="key-links">
-          Где взять бесплатный ключ (без карты):
-          <a href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">OpenRouter</a>,
-          <a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">Groq</a>,
-          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a>.
-          Примечание: при запуске локально из РФ зарубежным API может требоваться VPN.
-        </div>
-
-        <div class="test-result" id="test-result" hidden></div>
-
-        <div class="modal-actions">
-          <button type="button" class="btn btn-secondary" id="btn-test-key">Проверить ключ</button>
-          <div class="modal-actions-right">
-            <button type="button" class="btn btn-ghost" id="btn-reset-settings">Сбросить</button>
-            <button type="submit" class="btn btn-primary">Сохранить (на сессию)</button>
-          </div>
-        </div>
-      </form>
-    </div>
   </div>
 
   <script src="/static/app.js"></script>

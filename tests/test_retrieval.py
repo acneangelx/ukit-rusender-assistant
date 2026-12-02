@@ -90,7 +90,8 @@ def test_api_endpoints() -> None:
     with TestClient(app) as client:
         r_home = client.get("/")
         assert r_home.status_code == 200
-        assert "Ассистент поддержки uKit / RuSender" in r_home.text
+        assert "Помощник uKit и RuSender" in r_home.text
+        assert "Настройки API" not in r_home.text
 
         r_status = client.get("/api/status")
         assert r_status.status_code == 200
@@ -98,6 +99,7 @@ def test_api_endpoints() -> None:
         assert st["ukit_count"] >= 140
         assert st["rusender_count"] >= 130
         assert st["total_chunks"] >= 500
+        assert "ai_configured" in st
 
         r_ex = client.get("/api/examples")
         assert r_ex.status_code == 200
@@ -108,20 +110,20 @@ def test_api_endpoints() -> None:
         assert r_search.status_code == 200
         assert r_search.json()["is_relevant"] is True
 
-        # Valid support query with local fallback mode forced ('none')
+        # Valid support query
         r_chat = client.post(
             "/api/chat",
             json={
                 "message": "Сколько стоит создать интернет-магазин на uKit?",
                 "project": "all",
-                "llm_override": {"provider": "none"},
             },
         )
         assert r_chat.status_code == 200
         chat_data = r_chat.json()
-        assert chat_data["mode"] == "kb_only"
+        assert chat_data["mode"] in ("kb_only", "llm")
         assert len(chat_data["sources"]) >= 1
         assert chat_data["detected_project"] == "ukit"
+        assert "notice" not in chat_data
         assert_clean_typography(chat_data["answer"], "chat answer")
         assert_clean_typography(chat_data["plain_answer"], "chat plain_answer")
 
@@ -131,7 +133,6 @@ def test_api_endpoints() -> None:
             json={
                 "message": "Как приготовить борщ с чесноком?",
                 "project": "all",
-                "llm_override": {"provider": "none"},
             },
         )
         assert r_oos.status_code == 200
@@ -139,10 +140,6 @@ def test_api_endpoints() -> None:
         assert oos_data["mode"] == "not_found"
         assert oos_data["sources"] == []
         assert_clean_typography(oos_data["answer"], "oos answer")
-
-        r_test = client.post("/api/test-llm", json={"llm_override": {"provider": "none"}})
-        assert r_test.status_code == 200
-        assert r_test.json()["ok"] is True
 
 
 def test_project_typography() -> None:
