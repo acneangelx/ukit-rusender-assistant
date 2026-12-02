@@ -21,6 +21,7 @@ from app.search import KnowledgeBaseIndex
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_FILE = BASE_DIR / "data" / "kb_articles.json"
 STATIC_DIR = BASE_DIR / "static"
+INDEX_HTML = BASE_DIR / "app" / "templates" / "index.html"
 
 load_dotenv(BASE_DIR / ".env")
 
@@ -44,9 +45,11 @@ app = FastAPI(
     title="uKit & RuSender Support Mini-Assistant",
     version="1.0.0",
     lifespan=lifespan,
+    redirect_slashes=False,
 )
 
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 EXAMPLE_QUESTIONS: list[dict[str, str]] = [
     {
@@ -120,7 +123,7 @@ def to_plain_support_text(text: str) -> str:
 
 @app.get("/")
 async def serve_index() -> FileResponse:
-    index_path = STATIC_DIR / "index.html"
+    index_path = INDEX_HTML if INDEX_HTML.exists() else STATIC_DIR / "index.html"
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="UI index.html not found")
     return FileResponse(index_path)

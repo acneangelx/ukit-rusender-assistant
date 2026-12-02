@@ -148,7 +148,7 @@ def test_api_endpoints() -> None:
 def test_project_typography() -> None:
     files = [
         ROOT_DIR / "app" / "prompts.py",
-        ROOT_DIR / "static" / "index.html",
+        ROOT_DIR / "app" / "templates" / "index.html",
         ROOT_DIR / "static" / "app.js",
         ROOT_DIR / "README.md",
     ]
